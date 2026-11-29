@@ -1,3 +1,4 @@
+#!/usr/bin/env -S uv run --with-requirements requirements.txt
 # spanish-elections-bot
 # Copyright (C) 2019, Sergio Conde Gomez <skgsergio@gmail.com>
 #
@@ -14,147 +15,237 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import asyncio
 import hashlib
 import logging
+import os
+
+import aiohttp
+import telebot
+from telebot import types
+from telebot.async_telebot import AsyncTeleBot
+from telebot.asyncio_helper import ApiTelegramException
 
 import elections
 
-import telebot
-from telebot import types
-
-
 CACHE_TIME = 30
+
+DATA_ERRORS = (elections.FetchError, LookupError, TypeError, ValueError)
+TELEGRAM_ERRORS = (ApiTelegramException, aiohttp.ClientError, TimeoutError)
 
 
 logger = telebot.logger
 logger.setLevel(logging.INFO)
 
-with open("token.txt") as f:
-    bot = telebot.TeleBot(f.readline().strip())
+token = os.environ.get("BOT_TOKEN", "").strip()
 
-username = bot.get_me().username
+if not token:
+    raise SystemExit("Define la variable de entorno BOT_TOKEN")
 
-logger.info(f"Bot: @{username}")
+bot = AsyncTeleBot(token)
+
+username = None
 
 
 @bot.message_handler(commands=["start", "help"])
-def i_am_inline(m):
-    bot.reply_to(m, f"Soy un bot inline, escribe en cualquier chat @{username} y te saldrá un menú.\n\nNo necesito estar en grupo para funcionar.")
+async def i_am_inline(message):
+    await bot.reply_to(
+        message,
+        f"Soy un bot inline, escribe en cualquier chat @{username} y te saldrá un menú.\n\nNo necesito estar en grupo para funcionar.",
+    )
 
 
 @bot.message_handler(content_types=["new_chat_members"])
-def i_dont_like_groups(m):
+async def i_dont_like_groups(message):
     try:
-        logger.info(f"Leaving: {m.chat.title} ({m.chat.id})")
-        bot.leave_chat(m.chat.id)
+        logger.info(f"Leaving: {message.chat.title} ({message.chat.id})")
+        await bot.leave_chat(message.chat.id)
 
-    except Exception as e:
-        logger.error(e)
-
-
-@bot.inline_handler(lambda q: True)
-def query_elections(q):
-    try:
-        qs = q.query.split(" ")
-        section = qs[0]
-        query = " ".join(qs[1:])
-
-        if section not in elections.CODES.keys() and section != "avances":
-            bot.answer_inline_query(q.id, [
-                types.InlineQueryResultArticle(
-                    "None",
-                    "Escribe que dato quieres consultar:",
-                    types.InputTextMessageContent(f"No has especificado el dato a consultar: {', '.join(elections.CODES.keys())}, avances"),
-                    description=f"{', '.join(elections.CODES.keys())}, avances"
-                )
-            ])
-
-        elif section == "avances":
-            places = elections.getPlaces(query, section)
-
-            logger.info(f"[{q.from_user.id}][{q.from_user.first_name} {q.from_user.last_name} @{q.from_user.username}]: {section} {query} - Results: {[p['name'] for p in places.values()]}")
-
-            r = []
-            for cod, place in places.items():
-                res = elections.getAV(cod)
-
-                title = f"{place['name']} ({cod})"
-                r.append(types.InlineQueryResultArticle(
-                    hashlib.sha256(section.encode("utf-8") + title.encode("utf-8")).hexdigest(),
-                    title,
-                    format_av(place, res),
-                    description=f"{place['level']}"
-                ))
-
-            bot.answer_inline_query(q.id, r, cache_time=CACHE_TIME)
-
-        else:
-            places = elections.getPlaces(query, section)
-
-            logger.info(f"[{q.from_user.id}][{q.from_user.first_name} {q.from_user.last_name} @{q.from_user.username}]: {section} {query} - Results: {[p['name'] for p in places.values()]}")
-
-            r = []
-            for cod, place in places.items():
-                res = elections.getResults(cod, section)
-
-                title = f"{place['name']} ({cod})"
-                r.append(types.InlineQueryResultArticle(
-                    hashlib.sha256(section.encode("utf-8") + title.encode("utf-8")).hexdigest(),
-                    title,
-                    format_res(section, place, res),
-                    description=f"{place['level']}"
-                ))
-
-            bot.answer_inline_query(q.id, r, cache_time=CACHE_TIME)
-
-    except Exception as e:
-        logger.error(e)
+    except TELEGRAM_ERRORS as error:
+        logger.error(error)
 
 
-def format_res(section, place, res):
-    s = f"Resultados <i>{section}</i> en <b>{place['name']}</b> (<i>{place['level']}</i>) al <b>{res[0]['pcenes']}</b> escrutado\n\n"
+async def answer_places(section, places):
+    if section == "avances":
+        fetches = [elections.getAV(scope_id) for scope_id in places]
 
-    s += f"<b>Participación</b>: {res[0]['pvotant']} [<i>{res[0]['dpvotant']}</i>]\n\n"
-
-    s += f"<b>Abstención</b>: {res[0]['pabsten']} [<i>{res[0]['dpabsten']}</i>]\n"
-    s += f"<b>Nulos</b>: {res[0]['pvotnul']} [<i>{res[0]['dpvotnul']}</i>]\n"
-    s += f"<b>En Blanco</b>: {res[0]['pvotbla']} [<i>{res[0]['dpvotbla']}</i>]\n"
-
-    s += f"\nLas <b>{len(res[1])}</b> candidaturas más votadas:\n"
-
-    for r in res[1]:
-        if "nomcan" in r:
-            s += f"\n<b>{r['party']}</b> (<i>{r['nomcan']} {r['apecan']}</i>):"
-        else:
-            s += f"\n<b>{r['party']}</b>:"
-
-        if "carg" in r:
-            s += f" {r['carg']} [<i>{r['dcarg']}</i>]"
-
-        if "carg" in r and "vot" in r:
-            s += " |"
-
-        if "vot" in r:
-            s += f" {r['vot']} ({r['pvot']})"
-
-            if "dvot" in r:
-                s += f" [<i>{r['dvot']}</i> (<i>{r['dpvot']}</i>)]"
-
-    s += f"\n\n<a href=\"{elections.getLink(section, place['i'])}\">Ver datos</a>"
-
-    return types.InputTextMessageContent(s, parse_mode="HTML")
-
-
-def format_av(place, res):
-    s = f"Avances de participación en <b>{place['name']}</b>\n"
-
-    if res:
-        for r in res:
-            s += f"\n• {r['vava']} ({r['pvava']}) [<i>{r['dvava']}</i> (<i>{r['dpvava']}</i>)]"
     else:
-        s += f"\n• Aún no hay avances de participación"
+        fetches = [elections.getResults(scope_id, section) for scope_id in places]
 
-    return types.InputTextMessageContent(s, parse_mode="HTML")
+    outcomes = await asyncio.gather(*fetches, return_exceptions=True)
+
+    articles = []
+    errors = []
+
+    for (scope_id, place), outcome in zip(places.items(), outcomes):
+        if isinstance(outcome, Exception):
+            errors.append(outcome)
+            continue
+
+        title = f"{place['name']} ({scope_id.lstrip('0')})"
+        articles.append(
+            types.InlineQueryResultArticle(
+                hashlib.sha256(
+                    section.encode("utf-8") + title.encode("utf-8")
+                ).hexdigest(),
+                title,
+                format_av(place, outcome)
+                if section == "avances"
+                else format_res(section, place, outcome),
+                description=f"{place['level']}",
+            )
+        )
+
+    if errors:
+        logger.error(f"{len(errors)}/{len(places)} lugares fallaron: {errors[0]}")
+
+    if errors and not articles:
+        raise errors[0]
+
+    return articles
 
 
-bot.polling()
+@bot.inline_handler(lambda inline_query: True)
+async def query_elections(inline_query):
+    try:
+        words = inline_query.query.split(" ")
+        section = words[0]
+        place_query = " ".join(words[1:])
+
+        if section not in elections.CODES and section != "avances":
+            await bot.answer_inline_query(
+                inline_query.id,
+                [
+                    types.InlineQueryResultArticle(
+                        "None",
+                        "Escribe que dato quieres consultar:",
+                        types.InputTextMessageContent(
+                            f"No has especificado el dato a consultar: {', '.join(elections.CODES.keys())}, avances"
+                        ),
+                        description=f"{', '.join(elections.CODES.keys())}, avances",
+                    )
+                ],
+            )
+
+        else:
+            places = await elections.getPlaces(place_query)
+            user = inline_query.from_user
+
+            logger.info(
+                f"[{user.id}][{user.first_name} {user.last_name} @{user.username}]: {section} {place_query} - Results: {[place['name'] for place in places.values()]}"
+            )
+
+            await bot.answer_inline_query(
+                inline_query.id,
+                await answer_places(section, places),
+                cache_time=CACHE_TIME,
+            )
+
+    except (*DATA_ERRORS, *TELEGRAM_ERRORS) as error:
+        logger.error(error)
+
+        try:
+            await bot.answer_inline_query(
+                inline_query.id,
+                [
+                    types.InlineQueryResultArticle(
+                        "unavailable",
+                        "Datos no disponibles ahora",
+                        types.InputTextMessageContent(
+                            "La web de resultados no responde en este momento, inténtalo de nuevo en un rato."
+                        ),
+                        description="Inténtalo de nuevo en un rato",
+                    )
+                ],
+                cache_time=5,
+            )
+
+        except TELEGRAM_ERRORS as fallback_error:
+            logger.error(fallback_error)
+
+
+def num(number, sign=False):
+    number = round(number, 2)
+
+    if number == int(number):
+        number = int(number)
+
+    text = f"{number:{'+' if sign else ''},}"
+    return text.replace(",", "\0").replace(".", ",").replace("\0", ".")
+
+
+def format_delta(delta, suffix=""):
+    return f" [<i>{num(delta, True)}{suffix}</i>]" if delta else ""
+
+
+def format_res(section, place, result):
+    totals, party_results, candidates = result
+
+    link = f'<a href="{elections.getLink(section, place)}">Ver datos</a>'
+
+    if not totals["counted"]:
+        text = f"Resultados <i>{section}</i> en <b>{place['name']}</b> (<i>{place['level']}</i>)\n\nAún no ha comenzado el escrutinio.\n\n{link}"
+        return types.InputTextMessageContent(text, parse_mode="HTML")
+
+    text = f"Resultados <i>{section}</i> en <b>{place['name']}</b> (<i>{place['level']}</i>) al <b>{num(totals['counted'])}%</b> escrutado\n\n"
+
+    text += f"<b>Participación</b>: {num(totals['turnout'])}%{format_delta(totals['turnout_delta'], ' pp')}\n\n"
+
+    text += f"<b>Abstención</b>: {num(totals['abstention'])}%{format_delta(totals['abstention_delta'], ' pp')}\n"
+    text += f"<b>Nulos</b>: {num(totals['null'])}%{format_delta(totals['null_delta'], ' pp')}\n"
+    text += f"<b>En Blanco</b>: {num(totals['blank'])}%{format_delta(totals['blank_delta'], ' pp')}\n"
+
+    if candidates:
+        text += f"\nLos <b>{len(candidates)}</b> candidatos más votados:\n"
+
+        for candidate in candidates:
+            text += f"\n<b>{candidate['name']}</b> (<i>{candidate['party']}</i>): {num(candidate['votes'])} ({num(candidate['percentage'])}%)"
+
+    else:
+        ranking = "con más escaños" if totals["seats_total"] else "más votadas"
+        text += f"\nLas <b>{len(party_results)}</b> candidaturas {ranking}:\n"
+
+        for party in party_results:
+            seats = (
+                f"{num(party['seats'])}{format_delta(party['seats_delta'])} | "
+                if totals["seats_total"]
+                else ""
+            )
+            text += f"\n<b>{party['party']}</b>: {seats}{num(party['votes'])} ({num(party['percentage'])}%){format_delta(party['percentage_delta'], ' pp')}"
+
+    text += f"\n\n{link}"
+
+    return types.InputTextMessageContent(text, parse_mode="HTML")
+
+
+def format_av(place, advances):
+    text = f"Avances de participación en <b>{place['name']}</b>\n"
+
+    if advances:
+        for advance in advances:
+            deltas = (advance.get("avancesAnt") or [{}])[0].get("deltas") or {}
+            text += f"\n• {advance['hora']}: {num(elections.val(advance['votos']))} ({num(elections.val(advance['participacion']))}%)"
+
+            if deltas:
+                text += f" [<i>{num(deltas['votos'], True)}</i> (<i>{num(deltas['participacion'], True)}</i>)]"
+    else:
+        text += "\n• Aún no hay avances de participación"
+
+    return types.InputTextMessageContent(text, parse_mode="HTML")
+
+
+async def main():
+    global username
+
+    username = (await bot.get_me()).username
+
+    logger.info(f"Bot: @{username}")
+
+    try:
+        await bot.infinity_polling()
+
+    finally:
+        await elections.close()
+
+
+asyncio.run(main())
